@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-面向 MicroPhase Mizar Z7（Xilinx Zynq-7020 / `xc7z020clg400-2`）的精简 486DX/P5 级完整 SoC：由纯整数核 [X4.586SX](https://github.com/2080Tismqz/X4.586SX) 与独立 80 位硬件浮点协处理器 [i86767](https://github.com/2080Tismqz/i86767) 组合，配片上 128 KB BRAM L2 缓存、直连 PS HP0 AXI3 的 128 MB DDR3 主存、HDMI 640×480@60Hz 文本输出、UART、PIT 8254、PIC 8259 及裸机自检 BIOS ROM。
+面向 MicroPhase（微相）Mizar Z7（Xilinx Zynq-7020 / `xc7z020clg400-2`）的精简 486DX/P5 级完整 SoC：由纯整数核 [X4.586SX](https://github.com/2080Tismqz/X4.586SX) 与独立 80 位硬件浮点协处理器 [i86767](https://github.com/2080Tismqz/i86767) 组合，配片上 128 KB BRAM L2 缓存、直连 PS HP0 AXI3 的 128 MB DDR3 主存、HDMI 640×480@60Hz 文本输出、UART、PIT 8254、PIC 8259 及裸机自检 BIOS ROM。
 
 ## 系统结构
 
