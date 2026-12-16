@@ -8,6 +8,7 @@
 module l2_cache_axi (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        inv_req,
 
     // Simple 32-bit word-aligned request interface (from i486_soc_axi crossbar)
     input  wire        req_valid,
@@ -84,6 +85,7 @@ localparam [2:0]
 
 reg [2:0]  state;
 reg [11:0] flush_cnt;
+reg        inv_pend;
 
 // Captured request
 reg        cur_we;
@@ -131,8 +133,8 @@ always @(posedge clk) begin
     data_q <= {data_b3[data_raddr], data_b2[data_raddr], data_b1[data_raddr], data_b0[data_raddr]};
 end
 
-// Accept new request in L2_IDLE when write buffer has room (for writes)
-assign req_ready = (state == L2_IDLE) && (!req_we || !wb_full);
+// Accept new request in L2_IDLE when write buffer has room (for writes) and no invalidate pending
+assign req_ready = (state == L2_IDLE) && !inv_req && !inv_pend && (!req_we || !wb_full);
 
 // Track write buffer push/pop
 wire wb_push = (state == L2_TAG_CHK) && cur_we && !wb_full;
@@ -142,6 +144,7 @@ always @(posedge clk) begin
     if (!rst_n) begin
         state         <= L2_FLUSH;
         flush_cnt     <= 12'd0;
+        inv_pend      <= 1'b0;
         wstate        <= WS_IDLE;
         wb_head       <= 3'd0;
         wb_tail       <= 3'd0;
@@ -169,6 +172,7 @@ always @(posedge clk) begin
     end else begin
         resp_rvalid <= 1'b0;
         resp_wdone  <= 1'b0;
+        if (inv_req) inv_pend <= 1'b1;
 
         // --- Posted Write Buffer push/pop ---
         if (wb_push) begin
@@ -224,7 +228,13 @@ always @(posedge clk) begin
         end
 
         L2_IDLE: begin
-            if (req_valid && req_ready) begin
+            if (inv_pend) begin
+                if (wb_empty && (wstate == WS_IDLE)) begin
+                    inv_pend  <= 1'b0;
+                    flush_cnt <= 12'd0;
+                    state     <= L2_FLUSH;
+                end
+            end else if (req_valid && req_ready) begin
                 cur_we    <= req_we;
                 cur_addr  <= req_addr;
                 cur_rem   <= req_len;

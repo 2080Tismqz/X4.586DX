@@ -46,6 +46,13 @@ check("25 0038 3d 0030")
 # Queue FLD1 behind FDIV. FWAIT must see both operations.
 emit("d8 f1 d9 e8 9b df e0")
 check("25 0038 3d 0028")
+# 16-bit Real-Mode 94-byte FNSAVE / FRSTOR round-trip of 80-bit pi
+emit("db e3 d9 eb dd 36 0022 9b df e0")
+check("25 0038") # FNSAVE re-initializes TOP=0
+emit("dd 26 0022 db 3e 8022 9b")
+check("66 813e 8022 35c26821")
+check("66 813e 8422 a2da0fc9")
+check("813e 8822 0040")
 # Mixed paging. PDE[0] maps 0..4 MiB, PDE[1] points at PT at 0x4000.
 emit("66 c706 0030 87000000 66 c706 0430 03400000 66 c706 0040 03500000")
 emit("66 b8 00300000 0f22d8 2e 0f0116 2806") # CR3, LGDT
@@ -60,6 +67,14 @@ check("66 813e 0050 12345678") # read via 4 MiB identity page
 emit("c606 0050 12")  # write through large page too
 check("803e 0030 e7") # large page A+D
 check("803e 0040 63") # small page A+D
+# INVLPG on interior subpage (0x00100000) of 0..4 MiB PSE page must flush 4M TLB + subpages
+emit("c606 0030 a7 67 0f013d 00001000 c606 0050 34")
+check("803e 0030 e7") # re-walked PDE[0] and re-set D bit!
+# 32-bit Protected-Mode 108-byte FNSAVE / FRSTOR round-trip of 80-bit pi
+emit("dbe3 d9eb 66 dd36 0024 66 dd26 0024 db3e 8024 9b")
+check("66 813e 8024 35c26821")
+check("66 813e 8424 a2da0fc9")
+check("813e 8824 0040")
 # 16-bit #PF trap gate. Second page absent, handler checks the untouched
 # low dword, installs the mapping and retries the same instruction.
 emit("2e 0f011e 2e06 31f6 66 31 c0 66 31 d2")

@@ -236,43 +236,40 @@ task axi_read(input [16:0] addr, output [31:0] val);
 endtask
 
 `ifdef IPC_TEST
-`define PIPE dut.u_cpu.pipeline_inst
-`define IPCWB dut.u_cpu.pipeline_inst.write_inst
+`define CORE dut.u_cpu.u_core
 integer tick=0, start_tick=0, loops=0, stalls=0, bubbles=0;
 always @(posedge clk) begin
     tick = tick + 1;
-    if (`IPCWB.wr_ready && `IPCWB.wr_eip==32'h2a) begin
+    if (`CORE.retire && `CORE.dbg_ip==32'h2a) begin
         loops = loops+1;
         if (loops==8) start_tick=tick;
         if (loops==128) $display("IPC: insns=1200 cycles=%0d rd_wait=%0d empty=%0d",tick-start_tick,stalls,bubbles);
     end
-    if (loops>=8 && loops<128) begin
-        if (`PIPE.read_inst.rd_waiting_all) stalls=stalls+1;
-        if (`PIPE.rd_cmd==0) bubbles=bubbles+1;
-        if (loops==9) $display("tick=%0d rd=%h stall=%b ex=%h wr=%h", tick,`PIPE.rd_cmd,`PIPE.read_inst.rd_waiting_all,`PIPE.exe_cmd,`IPCWB.wr_cmd);
-    end
     if (dut.post_code==8'haa || dut.post_code==8'hee || tick>35000) begin
         if (dut.post_code===8'haa && loops==128) $display("=== ALL IPC TESTS PASSED ===");
-        else $display("[FAIL] IPC EIP=%h AX=%h BX=%h loops=%0d",`IPCWB.wr_eip,`IPCWB.eax,`IPCWB.ebx,loops);
+        else $display("[FAIL] IPC EIP=%h AX=%h BX=%h loops=%0d",`CORE.dbg_ip,`CORE.dbg_gpr[31:0],`CORE.dbg_gpr[127:96],loops);
         $finish;
     end
 end
 `endif
 `ifdef P5_TEST
-`define WB dut.u_cpu.pipeline_inst.write_inst
-integer overlap = 0; // issued, including 80 -> 40 MHz handoff
+`define CORE dut.u_cpu.u_core
+`define FUS  dut.u_cpu.u_core.g_fpu.u_fpu
+integer overlap = 0; // integer instructions retired concurrently while FPU executes FDIV
 integer trace_left = 420;
 reg queued = 0;
 always @(posedge clk) begin
-    if (dut.fpu_cmd_pend && dut.fpu_busy && !dut.fpu_cmd_sampled && dut.fpu_cmd_modrm_r == 8'he8)
+    if (`FUS.pend_v && `FUS.core_busy && (`FUS.pend_modrm == 8'he8))
         queued <= 1;
-    if (`WB.wr_ready) begin
+    if (`CORE.retire) begin
         if (trace_left > 0) begin
-        trace_left = trace_left - 1;
-        $display("exc=%h EIP=%h op=%h AX=%h DX=%h Z=%b busy=%b", dut.u_cpu.exc_vector, `WB.wr_eip, `WB.wr_decoder,
-                 `WB.eax, `WB.edx, `WB.zflag, dut.fpu_busy);
+            trace_left = trace_left - 1;
+            $display("EIP=%h op=%h AX=%h DX=%h Z=%b busy=%b",
+                     `CORE.u_exec.ip_start, `CORE.u_exec.op,
+                     `CORE.dbg_gpr[31:0], `CORE.dbg_gpr[95:64], `CORE.dbg_flags[6], dut.fpu_busy);
         end
-        if (`WB.wr_decoder[7:0] == 8'h43 && (dut.fpu_busy || dut.fpu_cmd_pend || dut.fpu_cmd_valid)) overlap = overlap + 1;
+        if (!`CORE.u_exec.pg && (`CORE.u_exec.op == 8'h43) && dut.fpu_busy)
+            overlap = overlap + 1;
     end
     if (dut.post_code == 8'hee || dut.post_code == 8'haa) begin
         $display("POST=%h FDIV overlap=%0d/20 queued=%b",dut.post_code,overlap,queued);
@@ -281,12 +278,13 @@ always @(posedge clk) begin
         $finish;
     end
 end
-initial begin repeat(30000) @(posedge clk); $display("[FAIL] watchdog"); $finish; end
+initial begin repeat(50000) @(posedge clk); $display("[FAIL] watchdog POST=%h EIP=%h", dut.post_code, `CORE.dbg_ip); $finish; end
 `endif
 `ifdef TRACE_X87
+`define FUS2 dut.u_cpu.u_core.g_fpu.u_fpu
 always @(posedge dut.fpu_clk)
-    if (dut.fpu_cmd_pend && !dut.fpu_busy)
-        $display("FPU %h %h ea=%h st=%h sw=%h",dut.fpu_cmd_op_r,dut.fpu_cmd_modrm_r,dut.fpu_cmd_ea_r,dut.dbg_st0,dut.dbg_sw);
+    if (`FUS2.can_launch)
+        $display("FPU %h %h mem=%h sw=%h",`FUS2.pend_op,`FUS2.pend_modrm,`FUS2.pend_mem,dut.dbg_sw);
 `endif
 reg [31:0] id_v, st_v, ch_v;
 integer polls, nbytes;

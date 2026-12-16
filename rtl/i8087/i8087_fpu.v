@@ -1,9 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 // i8087_fpu.v - Intel 8087 Math Coprocessor Top-Level RTL
 // 8x80-bit Register Stack, Full D8..DF Decoder, 16-bit Bus Master
 `timescale 1ns/1ps
 
 module i8087_fpu #(
-    parameter ADDR_W = 20
+    parameter ADDR_W     = 20,
+    parameter DIRECT_MEM = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -18,7 +20,15 @@ module i8087_fpu #(
     output wire        fpu_mem_active,
     output wire        fpu_int,
 
-    // Memory master bus (shared with CPU via SoC arbiter)
+    // Direct L1 D-cache fusion ports (used when DIRECT_MEM = 1)
+    input  wire [79:0] cmd_mem_data,
+    input  wire        res_hold,
+    output reg         res_push,
+    output reg  [79:0] res_data,
+    input  wire        strm_in_valid,
+    output wire        strm_wants_in,
+
+    // Memory master bus (shared with CPU via SoC arbiter when DIRECT_MEM = 0)
     output reg         mem_req,
     output reg         mem_we,
     output reg  [ADDR_W-1:0] mem_addr,
@@ -28,10 +38,11 @@ module i8087_fpu #(
     input  wire        mem_ready,
 
     // Debug outputs
-    output wire [15:0] dbg_cw,
-    output wire [15:0] dbg_sw,
-    output wire [15:0] dbg_tw,
-    output wire [79:0] dbg_st0
+    output wire [15:0]  dbg_cw,
+    output wire [15:0]  dbg_sw,
+    output wire [15:0]  dbg_tw,
+    output wire [79:0]  dbg_st0,
+    output wire [639:0] dbg_rf
 );
 
 `include "i8087_pkg.vh"
@@ -66,11 +77,19 @@ reg [19:0] fdp;   // Data pointer
 reg [10:0] fop;   // Last opcode
 
 wire [79:0] stack_top = st_valid[top] ? st_reg[top] : 80'b0;
+wire        sw_es     = sw[7] | (|(sw[5:0] & ~cw[5:0]));
+wire [15:0] sw_arch   = {sw_es, sw[14], top, sw[10:8], sw_es, sw[6:0]};
 assign dbg_cw  = cw;
-assign dbg_sw  = {fpu_busy, sw[14], top, sw[10:0]};
+assign dbg_sw  = DIRECT_MEM ? sw_arch : {fpu_busy, sw[14], top, sw[10:0]};
 assign dbg_tw  = tw;
 assign dbg_st0 = stack_top;
-assign fpu_int = |(sw[5:0] & ~cw[5:0]); // ES/IR bit when unmasked exception
+assign fpu_int = sw_es; // ES/IR bit when unmasked exception
+genvar gr;
+generate
+for (gr = 0; gr < 8; gr = gr + 1) begin : g_dbgrf
+    assign dbg_rf[gr*80 +: 80] = st_valid[gr] ? st_reg[gr] : 80'd0;
+end
+endgenerate
 
 // Submodules
 reg        conv_start;
@@ -193,12 +212,18 @@ localparam [3:0]
     F_MEM_WR     = 4'd7,
     F_MEM_WR_W   = 4'd8,
     F_SAVE_NEXT  = 4'd9,
-    F_RSTOR_NEXT = 4'd10;
+    F_RSTOR_NEXT = 4'd10,
+    F_STRM_OUT   = 4'd11,
+    F_STRM_IN    = 4'd12;
 
 reg [3:0]  state;
 reg [3:0]  mem_ret_state;
 reg        busy;
 reg        mem_active;
+reg [3:0]  strm_idx, strm_max;
+reg [15:0] env_cw, env_sw;
+
+assign strm_wants_in  = (state == F_STRM_IN);
 
 assign fpu_busy       = busy || second_write;
 assign fpu_mem_active = mem_active;
@@ -260,6 +285,7 @@ reg [2:0]  save_reg_idx; // 0..7 for FSAVE/FRSTOR
 wire [2:0] save_slot = top + save_reg_idx;
 wire [2:0] next_save_slot = save_slot + 3'd1;
 wire [2:0] stack_read_i = (state == F_IDLE) ? top + cmd_modrm[2:0] :
+                          (state == F_STRM_OUT) ? (top + strm_idx[2:0] - 3'd3) :
                           (state == F_SAVE_NEXT) ? next_save_slot : save_slot;
 wire [79:0] stack_i = st_valid[stack_read_i] ? st_reg[stack_read_i] : 80'b0;
 wire [79:0] stack_next = st_valid[next_slot] ? st_reg[next_slot] : 80'b0;
@@ -405,10 +431,17 @@ always @(posedge clk) begin
         m_ptr       <= 20'd0;
         save_reg_idx<= 3'd0;
         op_val      <= 80'd0;
+        res_push    <= 1'b0;
+        res_data    <= 80'd0;
+        strm_idx    <= 4'd0;
+        strm_max    <= 4'd0;
+        env_cw      <= 16'h037F;
+        env_sw      <= 16'h0000;
     end else begin
         conv_start  <= 1'b0;
         arith_start <= 1'b0;
         trans_start <= 1'b0;
+        res_push    <= 1'b0;
 
         case (state)
         F_IDLE: begin
@@ -453,7 +486,13 @@ always @(posedge clk) begin
                             3'd6: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b0; end // FDIV
                             3'd7: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b1; end // FDIVR
                         endcase
-                        start_mem_read(cmd_ea, 7'd4);
+                        if (DIRECT_MEM) begin
+                            conv_in    <= cmd_mem_data;
+                            conv_start <= 1'b1;
+                            state      <= F_CONV_IN;
+                        end else begin
+                            start_mem_read(cmd_ea, 7'd4);
+                        end
                     end
 
                     3'd1: begin // D9: FLD/FST/FSTP m32fp, FLDENV, FLDCW, FSTENV, FSTCW
@@ -461,7 +500,13 @@ always @(posedge clk) begin
                             3'd0: begin // FLD m32fp
                                 conv_op <= 4'd0;
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd4);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= cmd_mem_data;
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd4);
+                                end
                             end
                             3'd2, 3'd3: begin // FST / FSTP m32fp
                                 cur_conv_out_op  <= 4'd6; // FP80 -> FP32
@@ -469,29 +514,58 @@ always @(posedge clk) begin
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd4;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd6;
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
-                            3'd4: begin // FLDENV m14byte
-                                cur_act <= ACT_FLDENV;
-                                start_mem_read(cmd_ea, 7'd14);
+                            3'd4: begin // FLDENV
+                                if (DIRECT_MEM) begin
+                                    strm_idx <= 4'd0;
+                                    strm_max <= 4'd2;
+                                    state    <= F_STRM_IN;
+                                end else begin
+                                    cur_act <= ACT_FLDENV;
+                                    start_mem_read(cmd_ea, 7'd14);
+                                end
                             end
                             3'd5: begin // FLDCW m16
-                                cur_act <= ACT_FLDCW;
-                                start_mem_read(cmd_ea, 7'd2);
+                                if (DIRECT_MEM) begin
+                                    cw    <= cmd_mem_data[15:0];
+                                    sw[7] <= sw[7] | (|(sw[5:0] & ~cmd_mem_data[5:0]));
+                                    busy  <= 1'b0;
+                                end else begin
+                                    cur_act <= ACT_FLDCW;
+                                    start_mem_read(cmd_ea, 7'd2);
+                                end
                             end
-                            3'd6: begin // FSTENV m14byte
-                                pack_env14();
-                                cw[5:0] <= 6'b111111; // Mask all exceptions per x87 FSTENV
-                                start_mem_write(cmd_ea, 7'd14);
+                            3'd6: begin // FSTENV
+                                if (DIRECT_MEM) begin
+                                    env_cw   <= cw;
+                                    env_sw   <= sw_arch;
+                                    res_data <= {64'd0, tw};
+                                    res_push <= 1'b1;
+                                    cw[5:0]  <= 6'b111111;
+                                    strm_idx <= 4'd1;
+                                    strm_max <= 4'd2;
+                                    state    <= F_STRM_OUT;
+                                end else begin
+                                    pack_env14();
+                                    cw[5:0] <= 6'b111111; // Mask all exceptions per x87 FSTENV
+                                    start_mem_write(cmd_ea, 7'd14);
+                                end
                             end
                             3'd7: begin // FSTCW m16
-                                mbuf[0] <= cw[7:0];
-                                mbuf[1] <= cw[15:8];
-                                start_mem_write(cmd_ea, 7'd2);
+                                if (DIRECT_MEM) begin
+                                    res_data <= {64'd0, cw};
+                                    res_push <= 1'b1;
+                                    busy     <= 1'b0;
+                                end else begin
+                                    mbuf[0] <= cw[7:0];
+                                    mbuf[1] <= cw[15:8];
+                                    start_mem_write(cmd_ea, 7'd2);
+                                end
                             end
                             default: begin busy <= 1'b0; end
                         endcase
@@ -509,7 +583,13 @@ always @(posedge clk) begin
                             3'd6: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b0; end
                             3'd7: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b1; end
                         endcase
-                        start_mem_read(cmd_ea, 7'd4);
+                        if (DIRECT_MEM) begin
+                            conv_in    <= {48'd0, cmd_mem_data[63:32]};
+                            conv_start <= 1'b1;
+                            state      <= F_CONV_IN;
+                        end else begin
+                            start_mem_read(cmd_ea, 7'd4);
+                        end
                     end
 
                     3'd3: begin // DB: FILD/FIST/FISTP m32int, FLD/FSTP m80fp
@@ -517,27 +597,47 @@ always @(posedge clk) begin
                             3'd0: begin // FILD m32int
                                 conv_op <= 4'd3;
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd4);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= {48'd0, cmd_mem_data[63:32]};
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd4);
+                                end
                             end
                             3'd2, 3'd3: begin // FIST / FISTP m32int
                                 cur_pop_cnt      <= (cmd_modrm[5:3] == 3'd3) ? 2'd1 : 2'd0;
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd4;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd9; // FP80 -> INT32
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
                             3'd5: begin // FLD m80fp (no conversion!)
-                                cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd10);
+                                if (DIRECT_MEM) begin
+                                    top    <= top - 3'd1;
+                                    set_st(top - 3'd1, cmd_mem_data);
+                                    sw[14] <= 1'b0;
+                                    busy   <= 1'b0;
+                                end else begin
+                                    cur_act <= ACT_PUSH;
+                                    start_mem_read(cmd_ea, 7'd10);
+                                end
                             end
                             3'd7: begin // FSTP m80fp
-                                pack_fp80_mbuf(stack_top);
-                                pop_stack(2'd1);
-                                start_mem_write(cmd_ea, 7'd10);
+                                if (DIRECT_MEM) begin
+                                    res_data <= stack_top;
+                                    res_push <= 1'b1;
+                                    pop_stack(2'd1);
+                                    busy     <= 1'b0;
+                                end else begin
+                                    pack_fp80_mbuf(stack_top);
+                                    pop_stack(2'd1);
+                                    start_mem_write(cmd_ea, 7'd10);
+                                end
                             end
                             default: begin busy <= 1'b0; end
                         endcase
@@ -555,7 +655,13 @@ always @(posedge clk) begin
                             3'd6: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b0; end
                             3'd7: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b1; end
                         endcase
-                        start_mem_read(cmd_ea, 7'd8);
+                        if (DIRECT_MEM) begin
+                            conv_in    <= cmd_mem_data;
+                            conv_start <= 1'b1;
+                            state      <= F_CONV_IN;
+                        end else begin
+                            start_mem_read(cmd_ea, 7'd8);
+                        end
                     end
 
                     3'd5: begin // DD: FLD/FST/FSTP m64fp, FRSTOR, FSAVE, FSTSW
@@ -563,34 +669,63 @@ always @(posedge clk) begin
                             3'd0: begin // FLD m64fp
                                 conv_op <= 4'd1;
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd8);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= cmd_mem_data;
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd8);
+                                end
                             end
                             3'd2, 3'd3: begin // FST / FSTP m64fp
                                 cur_pop_cnt      <= (cmd_modrm[5:3] == 3'd3) ? 2'd1 : 2'd0;
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd8;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd7; // FP80 -> FP64
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
                                 state      <= F_CONV_OUT;
                             end
-                            3'd4: begin // FRSTOR m94byte (14B env + 8*10B stack)
-                                cur_act      <= ACT_FRSTOR;
-                                save_reg_idx <= 3'd0;
-                                start_mem_read(cmd_ea, 7'd14);
+                            3'd4: begin // FRSTOR
+                                if (DIRECT_MEM) begin
+                                    strm_idx <= 4'd0;
+                                    strm_max <= 4'd10;
+                                    state    <= F_STRM_IN;
+                                end else begin
+                                    cur_act      <= ACT_FRSTOR;
+                                    save_reg_idx <= 3'd0;
+                                    start_mem_read(cmd_ea, 7'd14);
+                                end
                             end
-                            3'd6: begin // FSAVE m94byte
-                                pack_env14();
-                                cur_fsave_init <= 1'b1;
-                                save_reg_idx   <= 3'd0;
-                                start_mem_write(cmd_ea, 7'd14);
+                            3'd6: begin // FSAVE
+                                if (DIRECT_MEM) begin
+                                    env_cw         <= cw;
+                                    env_sw         <= sw_arch;
+                                    res_data       <= {64'd0, tw};
+                                    res_push       <= 1'b1;
+                                    cur_fsave_init <= 1'b1;
+                                    strm_idx       <= 4'd1;
+                                    strm_max       <= 4'd10;
+                                    state          <= F_STRM_OUT;
+                                end else begin
+                                    pack_env14();
+                                    cur_fsave_init <= 1'b1;
+                                    save_reg_idx   <= 3'd0;
+                                    start_mem_write(cmd_ea, 7'd14);
+                                end
                             end
                             3'd7: begin // FSTSW m16
-                                mbuf[0] <= sw[7:0];
-                                mbuf[1] <= {1'b0, sw[14], top, sw[10:8]}; // B=0 when idle
-                                start_mem_write(cmd_ea, 7'd2);
+                                if (DIRECT_MEM) begin
+                                    res_data <= {64'd0, sw_arch};
+                                    res_push <= 1'b1;
+                                    busy     <= 1'b0;
+                                end else begin
+                                    mbuf[0] <= sw[7:0];
+                                    mbuf[1] <= {1'b0, sw[14], top, sw[10:8]}; // B=0 when idle
+                                    start_mem_write(cmd_ea, 7'd2);
+                                end
                             end
                             default: begin busy <= 1'b0; end
                         endcase
@@ -608,7 +743,13 @@ always @(posedge clk) begin
                             3'd6: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b0; end
                             3'd7: begin cur_act <= ACT_ARITH_ST0; cur_arith_op <= 4'd3; cur_rev <= 1'b1; end
                         endcase
-                        start_mem_read(cmd_ea, 7'd2);
+                        if (DIRECT_MEM) begin
+                            conv_in    <= {48'd0, cmd_mem_data[63:32]};
+                            conv_start <= 1'b1;
+                            state      <= F_CONV_IN;
+                        end else begin
+                            start_mem_read(cmd_ea, 7'd2);
+                        end
                     end
 
                     3'd7: begin // DF: FILD/FIST/FISTP m16, FBLD/FBSTP m80bcd, FILD/FISTP m64int
@@ -616,14 +757,20 @@ always @(posedge clk) begin
                             3'd0: begin // FILD m16int
                                 conv_op <= 4'd2;
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd2);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= {48'd0, cmd_mem_data[63:32]};
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd2);
+                                end
                             end
                             3'd2, 3'd3: begin // FIST / FISTP m16int
                                 cur_pop_cnt      <= (cmd_modrm[5:3] == 3'd3) ? 2'd1 : 2'd0;
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd2;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd8; // FP80 -> INT16
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
@@ -632,19 +779,31 @@ always @(posedge clk) begin
                             3'd4: begin // FBLD m80bcd
                                 conv_op <= 4'd5; // BCD80 -> FP80
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd10);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= cmd_mem_data;
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd10);
+                                end
                             end
                             3'd5: begin // FILD m64int
                                 conv_op <= 4'd4; // INT64 -> FP80
                                 cur_act <= ACT_PUSH;
-                                start_mem_read(cmd_ea, 7'd8);
+                                if (DIRECT_MEM) begin
+                                    conv_in    <= cmd_mem_data;
+                                    conv_start <= 1'b1;
+                                    state      <= F_CONV_IN;
+                                end else begin
+                                    start_mem_read(cmd_ea, 7'd8);
+                                end
                             end
                             3'd6: begin // FBSTP m80bcd
                                 cur_pop_cnt      <= 2'd1;
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd10;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd11; // FP80 -> BCD80
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
@@ -655,7 +814,7 @@ always @(posedge clk) begin
                                 cur_mem_is_write <= 1'b1;
                                 m_ptr      <= cmd_ea;
                                 m_len      <= 7'd8;
-                                mem_active <= 1'b1;
+                                mem_active <= !DIRECT_MEM;
                                 conv_op    <= 4'd10; // FP80 -> INT64
                                 conv_in    <= stack_top;
                                 conv_start <= 1'b1;
@@ -922,7 +1081,13 @@ always @(posedge clk) begin
                             end
                         end
 
-                        default: busy <= 1'b0; // DF E0 etc.
+                        default: begin // DF E0 (FNSTSW AX) etc.
+                            if (DIRECT_MEM && cmd_modrm == 8'hE0) begin
+                                res_data <= {64'd0, sw_arch};
+                                res_push <= 1'b1;
+                            end
+                            busy <= 1'b0;
+                        end
                         endcase
                     end
                 end
@@ -1028,6 +1193,7 @@ always @(posedge clk) begin
             if (conv_done) begin
                 sw[0] <= sw[0] | conv_ie;
                 sw[5] <= sw[5] | conv_pe;
+                sw[7] <= sw[7] | ((conv_ie & ~cw[0]) | (conv_pe & ~cw[5]));
                 op_val <= conv_out;
 
                 case (cur_act)
@@ -1075,6 +1241,7 @@ always @(posedge clk) begin
                 sw[3] <= sw[3] | arith_oe;
                 sw[4] <= sw[4] | arith_ue;
                 sw[5] <= sw[5] | arith_pe;
+                sw[7] <= sw[7] | (|({arith_pe, arith_ue, arith_oe, arith_ze, 1'b0, arith_ie} & ~cw[5:0]));
 
                 case (cur_act)
                 ACT_ARITH_ST0,
@@ -1131,6 +1298,7 @@ always @(posedge clk) begin
                 sw[3] <= sw[3] | trans_oe;
                 sw[4] <= sw[4] | trans_ue;
                 sw[5] <= sw[5] | trans_pe;
+                sw[7] <= sw[7] | (|({trans_pe, trans_ue, trans_oe, trans_ze, 1'b0, trans_ie} & ~cw[5:0]));
 
                 case (cur_act)
                 ACT_FPTAN,
@@ -1183,11 +1351,27 @@ always @(posedge clk) begin
                 sw[3] <= sw[3] | conv_oe;
                 sw[4] <= sw[4] | conv_ue;
                 sw[5] <= sw[5] | conv_pe;
-                pack_fp80_mbuf(conv_out);
-                if (cur_pop_cnt != 2'd0)
-                    pop_stack(cur_pop_cnt);
-                m_idx <= 7'd0;
-                state <= F_MEM_WR;
+                sw[7] <= sw[7] | (|({conv_pe, conv_ue, conv_oe, 1'b0, 1'b0, conv_ie} & ~cw[5:0]));
+                if (DIRECT_MEM) begin
+                    if (|({conv_pe, conv_ue, conv_oe, 1'b0, 1'b0, conv_ie} & ~cw[5:0])) begin
+                        // Unmasked store exception: suppress memory write and stack pop
+                        busy  <= 1'b0;
+                        state <= F_IDLE;
+                    end else begin
+                        res_data <= conv_out;
+                        res_push <= 1'b1;
+                        if (cur_pop_cnt != 2'd0)
+                            pop_stack(cur_pop_cnt);
+                        busy  <= 1'b0;
+                        state <= F_IDLE;
+                    end
+                end else begin
+                    pack_fp80_mbuf(conv_out);
+                    if (cur_pop_cnt != 2'd0)
+                        pop_stack(cur_pop_cnt);
+                    m_idx <= 7'd0;
+                    state <= F_MEM_WR;
+                end
             end
         end
 
@@ -1264,6 +1448,49 @@ always @(posedge clk) begin
                     mem_wdata <= {8'd0, mbuf[m_idx]};
                 end
                 state <= F_MEM_WR_W;
+            end
+        end
+
+        F_STRM_OUT: begin
+            if (!res_hold && !res_push) begin
+                if (strm_idx == 4'd1)      res_data <= {64'd0, env_cw};
+                else if (strm_idx == 4'd2) res_data <= {64'd0, env_sw};
+                else                       res_data <= stack_i;
+                res_push <= 1'b1;
+                if (strm_idx == strm_max) begin
+                    if (cur_fsave_init) begin
+                        cw  <= 16'h037F;
+                        sw  <= 16'h0000;
+                        tw  <= 16'hFFFF;
+                        top <= 3'd0;
+                    end
+                    busy  <= 1'b0;
+                    state <= F_IDLE;
+                end else begin
+                    strm_idx <= strm_idx + 4'd1;
+                end
+            end
+        end
+
+        F_STRM_IN: begin
+            if (strm_in_valid) begin
+                if (strm_idx == 4'd0) begin
+                    sw  <= cmd_mem_data[15:0];
+                    top <= cmd_mem_data[13:11];
+                end else if (strm_idx == 4'd1) begin
+                    cw    <= cmd_mem_data[15:0];
+                    sw[7] <= sw[7] | (|(sw[5:0] & ~cmd_mem_data[5:0]));
+                end else if (strm_idx == strm_max) begin
+                    tw <= cmd_mem_data[15:0];
+                end else begin
+                    set_st(top + strm_idx[2:0] - 3'd2, cmd_mem_data);
+                end
+                if (strm_idx == strm_max) begin
+                    busy  <= 1'b0;
+                    state <= F_IDLE;
+                end else begin
+                    strm_idx <= strm_idx + 4'd1;
+                end
             end
         end
 

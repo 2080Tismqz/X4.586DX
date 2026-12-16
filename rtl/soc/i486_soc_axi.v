@@ -1,10 +1,13 @@
-// i486_soc_axi.v - Mizar Z7 (XC7Z020) v2.0 SoC:
-//   - ao486 32-bit 80486 CPU Core (real + protected + paging, L1 I-cache)
-//   - Slimmed 80-bit Hardware IEEE-754 x87 FPU (4 DSP48E1 + BRAM CORDIC/BKM)
-//   - 128 MB Linear RAM via AXI3 Master (M_AXI_MEM -> Zynq S_AXI_HP0 @ DDR3 0x0800_0000)
-//   - 64 KB BIOS ROM BRAM (loaded from SD card via ARM S_AXI 0x43C1_0000, fallback default)
+// SPDX-License-Identifier: GPL-3.0-or-later
+// i486_soc_axi.v - X4.586DX v2.0 Mizar Z7 (XC7Z020) SoC:
+//   - TetriumSX 8-Stage Pipelined x86 CPU Core + Full Pentium P5 (i586) ISA & 4 MiB PSE
+//     (16 KB 4-way L1 I-Cache, 32 KB 8-way Dual-Bank L1 D-Cache, BTB/gselect/RAS, uTLB + L1/L2 TLB)
+//   - Deeply Fused i86767 80-bit Hardware IEEE-754 x87 FPU (Apache-2.0; 16 DSP48E1 + BRAM CORDIC/BKM,
+//     direct 80-bit L1 D-Cache operand/store fusion, synchronous 40 MHz BUFGCE, non-blocking queue)
+//   - 128 KB Unified L2 Cache + 8-Deep Posted Write Buffer -> 128 MB DDR3 via Zynq S_AXI_HP0
+//   - 64 KB BIOS ROM BRAM (DOA_REG pipelined 1-word/cycle burst, writable via ARM S_AXI 0x43C1_0000)
 //   - HDMI 640x480@60Hz TMDS 80x25 Color Text (B800:0000)
-//   - SD Card DMA Mailbox (486 I/O 0x2F0..0x2F8 <-> ARM PS SD0)
+//   - SD Card DMA Mailbox (I/O 0x2F0..0x2F8 <-> ARM PS SD0)
 //   - COM1 16550 UART Bridge (CP2102), 8254 PIT, 8259A PIC, POST 0x80
 `timescale 1ns/1ps
 
@@ -180,10 +183,12 @@ initial begin
     end
 end
 
-reg  [13:0] rom_cpu_addr;
+wire [13:0] rom_rd_addr;
+reg  [31:0] rom_cpu_p1;
 reg  [31:0] rom_cpu_rdata;
 always @(posedge clk) begin
-    rom_cpu_rdata <= {rom_hi[rom_cpu_addr], rom_lo[rom_cpu_addr]};
+    rom_cpu_p1    <= {rom_hi[rom_rd_addr], rom_lo[rom_rd_addr]};
+    rom_cpu_rdata <= rom_cpu_p1; // Enables RAMB36E1 DOA_REG=1 for 80+ MHz timing closure
 end
 
 reg         rom_axi_we;
@@ -233,240 +238,87 @@ hdmi_text_tmds #(
 );
 
 // -------------------------------------------------------------------------
-// ao486 32-bit 80486 CPU Core + Slimmed 80-bit x87 FPU
+// TetriumSX + Pentium P5 ISA + Deeply Fused i86767 80-bit Hardware x87 FPU
 // -------------------------------------------------------------------------
-wire [29:0] avm_address;
-wire [31:0] avm_writedata;
-wire [3:0]  avm_byteenable;
-wire [3:0]  avm_burstcount;
-wire        avm_write;
-wire        avm_read;
-reg         avm_waitrequest;
-reg         avm_readdatavalid;
-reg  [31:0] avm_readdata;
-
-wire        io_read_do;
-wire [15:0] io_read_address;
-wire [2:0]  io_read_length;
+reg         io_read_do;
+reg  [15:0] io_read_address;
+reg  [2:0]  io_read_length;
 reg  [31:0] io_read_data;
 reg         io_read_done;
 
-wire        io_write_do;
-wire [15:0] io_write_address;
-wire [2:0]  io_write_length;
-wire [31:0] io_write_data;
+reg         io_write_do;
+reg  [15:0] io_write_address;
+reg  [2:0]  io_write_length;
+reg  [31:0] io_write_data;
 reg         io_write_done;
 
 wire        pic_intr;
 wire [7:0]  pic_inta_vec;
-wire        cpu_inta;
+reg         cpu_inta;
 
+wire        wb_cyc, wb_stb, wb_we, wb_lock, wb_fill;
+wire [31:2] wb_adr;
+wire [3:0]  wb_sel;
+wire [31:0] wb_dato;
+wire [1:0]  wb_tga;
+wire [31:0] wb_dati;
+wire        wb_ack;
+reg         wb_stall;
+
+wire        cpu_cflush, cpu_cwback, cpu_halted, cpu_shutdown;
+wire        fpu_ferr, fpu_clk;
+reg         fpu_ignne, ferr_q;
+wire        fpu_busy;
 wire [15:0] dbg_cw, dbg_sw, dbg_tw;
-wire        fpu_busy, fpu_mem_active, fpu_int;
-wire        fpu_cmd_valid;
-wire [2:0]  fpu_opcode;
-wire [7:0]  fpu_modrm;
-wire [31:0] fpu_ea;
-wire        fpu_has_mem;
 
-reg        fpu_cmd_pend;
-reg        fpu_cmd_has_mem_r;
-ao486 u_cpu (
-    .clk               (clk),
-    .rst_n             (sys_rst_n),
-    .a20_enable        (a20_gate),
-    .cache_disable     (1'b0),
-
-    .interrupt_do      (pic_intr),
-    .interrupt_vector  (pic_inta_vec),
-    .interrupt_done    (cpu_inta),
-
-    .avm_address       (avm_address),
-    .avm_writedata     (avm_writedata),
-    .avm_byteenable    (avm_byteenable),
-    .avm_burstcount    (avm_burstcount),
-    .avm_write         (avm_write),
-    .avm_read          (avm_read),
-    .avm_waitrequest   (avm_waitrequest),
-    .avm_readdatavalid (avm_readdatavalid),
-    .avm_readdata      (avm_readdata),
-
-    .dma_address       (24'd0),
-    .dma_16bit         (1'b0),
-    .dma_write         (1'b0),
-    .dma_writedata     (16'd0),
-    .dma_read          (1'b0),
-    .dma_readdata      (),
-    .dma_readdatavalid (),
-    .dma_waitrequest   (),
-
-    .io_read_do        (io_read_do),
-    .io_read_address   (io_read_address),
-    .io_read_length    (io_read_length),
-    .io_read_data      (io_read_data),
-    .io_read_done      (io_read_done),
-
-    .io_write_do       (io_write_do),
-    .io_write_address  (io_write_address),
-    .io_write_length   (io_write_length),
-    .io_write_data     (io_write_data),
-    .io_write_done     (io_write_done),
-
-    .fpu_slot_free     (!fpu_cmd_pend && !fpu_int),
-    .fpu_status        (dbg_sw),
-    .fpu_busy          (fpu_busy | fpu_cmd_pend),
-    .fpu_mem_active    (fpu_mem_active | (fpu_cmd_pend & fpu_cmd_has_mem_r)),
-    .fpu_cmd_valid     (fpu_cmd_valid),
-    .fpu_opcode        (fpu_opcode),
-    .fpu_modrm         (fpu_modrm),
-    .fpu_ea            (fpu_ea),
-    .fpu_has_mem       (fpu_has_mem)
-);
-
-// Synchronous divide-by-2 clock for 80-bit x87 FPU (80 MHz / 2 = 40 MHz, 25 ns period)
-// Keep the divider running during reset. All x87 units sample reset
-// synchronously, so gating off every reset edge leaves state undefined.
-reg fpu_div_bit = 1'b0;
-always @(posedge clk) fpu_div_bit <= ~fpu_div_bit;
-wire fpu_ce = fpu_div_bit;
-wire fpu_clk;
-`ifdef SIMULATION
-reg fpu_ce_lat = 1'b0;
-always @(negedge clk) fpu_ce_lat <= fpu_ce;
-assign fpu_clk = clk & fpu_ce_lat;
-`else
-BUFGCE u_fpu_bufgce (
-    .I  (clk),
-    .CE (fpu_ce),
-    .O  (fpu_clk)
-);
-`endif
-
-// Synchronous 80 MHz -> 40 MHz FPU command & memory handshake bridge
-reg [2:0]  fpu_cmd_op_r;
-reg [7:0]  fpu_cmd_modrm_r;
-reg [27:0] fpu_cmd_ea_r;
-
-wire        fpu_mem_req;
-wire        fpu_mem_we;
-wire [27:0] fpu_mem_addr;
-wire [15:0] fpu_mem_wdata;
-wire        fpu_mem_word;
-reg  [15:0] fpu_mem_rdata;
-reg         fpu_mem_ready;
-reg         fpu_mem_done_hold;
-reg  [15:0] fpu_mem_rdata_hold;
-
-reg        fpu_cmd_sampled;
-reg        fpu_mem_sampled;
-
+reg         rst_sync_q, cpu_rst;
 always @(posedge clk) begin
-    if (!sys_rst_n) begin
-        fpu_cmd_pend       <= 1'b0;
-        fpu_cmd_sampled    <= 1'b0;
-        fpu_cmd_op_r       <= 3'd0;
-        fpu_cmd_modrm_r    <= 8'd0;
-        fpu_cmd_ea_r       <= 28'd0;
-        fpu_cmd_has_mem_r  <= 1'b0;
-        fpu_mem_done_hold  <= 1'b0;
-        fpu_mem_sampled    <= 1'b0;
-        fpu_mem_rdata_hold <= 16'd0;
-    end else begin
-        // Record what u_fpu is sampling on the fpu_clk rising edge
-        if (fpu_ce) begin
-            fpu_cmd_sampled <= fpu_cmd_pend && !fpu_busy;
-            fpu_mem_sampled <= fpu_mem_done_hold;
-        end else begin
-            fpu_cmd_sampled <= 1'b0;
-            fpu_mem_sampled <= 1'b0;
-        end
-
-        if (fpu_cmd_valid) begin
-            fpu_cmd_pend      <= 1'b1;
-            fpu_cmd_op_r      <= fpu_opcode;
-            fpu_cmd_modrm_r   <= fpu_modrm;
-            fpu_cmd_ea_r      <= fpu_ea[27:0];
-            fpu_cmd_has_mem_r <= fpu_has_mem;
-        end else if (fpu_cmd_sampled) begin
-            fpu_cmd_pend <= 1'b0; // Cleared 1 full 80 MHz cycle AFTER fpu_clk rising edge!
-        end
-
-        if (fpu_mem_ready) begin
-            fpu_mem_done_hold  <= 1'b1;
-            fpu_mem_rdata_hold <= fpu_mem_rdata;
-        end else if (fpu_mem_sampled) begin
-            fpu_mem_done_hold  <= 1'b0;
-        end
-    end
+    rst_sync_q <= ~sys_rst_n;
+    cpu_rst    <= rst_sync_q | cpu_shutdown;
 end
 
-
-wire [79:0] dbg_st0;
-
-i8087_fpu #(
-    .ADDR_W (28)
-) u_fpu (
-    .clk            (fpu_clk),
-    .rst_n          (sys_rst_n),
-    .cmd_valid      (fpu_cmd_pend && !fpu_busy),
-    .cmd_opcode     (fpu_cmd_op_r),
-    .cmd_modrm      (fpu_cmd_modrm_r),
-    .cmd_ea         (fpu_cmd_ea_r),
-    .cmd_has_mem    (fpu_cmd_has_mem_r),
-    .fpu_busy       (fpu_busy),
-    .fpu_mem_active (fpu_mem_active),
-    .fpu_int        (fpu_int),
-    .mem_req        (fpu_mem_req),
-    .mem_we         (fpu_mem_we),
-    .mem_addr       (fpu_mem_addr),
-    .mem_wdata      (fpu_mem_wdata),
-    .mem_word       (fpu_mem_word),
-    .mem_rdata      (fpu_mem_rdata_hold),
-    .mem_ready      (fpu_mem_done_hold),
-    .dbg_cw         (dbg_cw),
-    .dbg_sw         (dbg_sw),
-    .dbg_tw         (dbg_tw),
-    .dbg_st0        (dbg_st0)
+tetrium_top #(
+    .CACHEABLE    (64'hFFFF_00FF_FFFF_FFFF), // 0xA0000..0xBFFFF (VRAM) uncached + write-combining
+    .WCOMB        (64'h0000_FF00_0000_0000),
+    .BUS_DW       (32),
+    .RESET_CSBASE (32'hFFFF_0000),
+    .RESET_CR0    (32'h0000_0010),           // L1 I$/D$ enabled from reset (obeys software CR0.CD/NW)
+    .CPU_SIG      (32'h0000_052C),           // Pentium P5 (Family 5, Model 2, Stepping 12)
+    .HAS_CPUID    (1'b1),
+    .HAS_FPU      (1'b1)
+) u_cpu (
+    .clk          (clk),
+    .rst          (cpu_rst),
+    .wb_cyc       (wb_cyc),
+    .wb_stb       (wb_stb),
+    .wb_we        (wb_we),
+    .wb_adr       (wb_adr),
+    .wb_sel       (wb_sel),
+    .wb_dato      (wb_dato),
+    .wb_tga       (wb_tga),
+    .wb_lock      (wb_lock),
+    .wb_fill      (wb_fill),
+    .wb_dati      (wb_dati),
+    .wb_ack       (wb_ack),
+    .wb_stall     (wb_stall),
+    .intr         (pic_intr),
+    .nmi          (1'b0),
+    .a20m         (~a20_gate),
+    .snoop_v      (1'b0),
+    .snoop_line   (28'd0),
+    .flush        (1'b0),
+    .cflush       (cpu_cflush),
+    .cwback       (cpu_cwback),
+    .halted       (cpu_halted),
+    .shutdown     (cpu_shutdown),
+    .ferr         (fpu_ferr),
+    .ignne        (fpu_ignne),
+    .dbg_fpu_busy (fpu_busy),
+    .dbg_fpu_cw   (dbg_cw),
+    .dbg_fpu_sw   (dbg_sw),
+    .dbg_fpu_tag  (dbg_tw),
+    .fpu_clk_o    (fpu_clk)
 );
-
-// -------------------------------------------------------------------------
-// Memory Crossbar + AXI4 Master (128 MB DDR3 @ 0x0800_0000 + ROM + VRAM)
-// -------------------------------------------------------------------------
-localparam [3:0]
-    MS_IDLE      = 4'd0,
-    MS_ROM_RD    = 4'd1,
-    MS_VRAM_RD   = 4'd2,
-    MS_ROM_PRE   = 4'd3,
-    MS_AXI_R     = 4'd4,
-    MS_VRAM_PRE  = 4'd5,
-    MS_FPU_RD_PRE= 4'd6,
-    MS_AXI_B     = 4'd7,
-    MS_FPU_RD_W  = 4'd8,
-    MS_FPU_RD_HI = 4'd9,
-    MS_FPU_WR_HI = 4'd10,
-    MS_FPU_AXI_R = 4'd11,
-    MS_FPU_AXI_W = 4'd12,
-    MS_FPU_AXI_B = 4'd13,
-    MS_DUMMY_RD  = 4'd14;
-
-reg [3:0]  mstate;
-reg [3:0]  burst_rem;
-reg [31:0] cur_baddr;
-reg [31:0] cur_wdata;
-reg [3:0]  cur_wstrb;
-reg        fpu_second_byte;
-reg [7:0]  fpu_lo_byte;
-
-wire [31:0] cpu_baddr = {avm_address, 2'b00};
-wire cpu_is_rom  = (cpu_baddr[31:16] == 16'h000F) || (cpu_baddr[31:16] == 16'hFFFF);
-wire cpu_is_vram = (cpu_baddr[31:12] == 20'h000B8);
-wire cpu_is_ddr  = (cpu_baddr[31:27] == 5'd0) && !cpu_is_rom && !cpu_is_vram;
-
-wire fpu_is_rom  = (fpu_mem_addr[27:16] == 12'h00F);
-wire fpu_is_vram = (fpu_mem_addr[27:12] == 16'h00B8);
-wire fpu_is_ddr  = (fpu_mem_addr[27] == 1'b0) && !fpu_is_rom && !fpu_is_vram;
-
-wire fpu_req_active = fpu_mem_req && !fpu_mem_ready && !fpu_mem_done_hold;
 
 // -------------------------------------------------------------------------
 // 128 KB Unified L2 Cache + 8-Deep Posted Write Buffer -> Zynq S_AXI_HP0
@@ -485,6 +337,7 @@ wire        l2_resp_wdone;
 l2_cache_axi u_l2 (
     .clk           (clk),
     .rst_n         (sys_rst_n),
+    .inv_req       (cpu_cflush),
     .req_valid     (l2_req_valid),
     .req_we        (l2_req_we),
     .req_addr      (l2_req_addr),
@@ -514,290 +367,313 @@ l2_cache_axi u_l2 (
     .M_AXI_RVALID  (M_AXI_MEM_RVALID)
 );
 
-// Combinational avm_waitrequest: accept CPU request only in MS_IDLE when FPU is idle and L2 is ready
+// -------------------------------------------------------------------------
+// 32-bit Pipelined Wishbone B4 Bridge + 16-Entry Registered Ack Queue
+//   - BIOS ROM: 1-word/cycle pipelined burst with DOA_REG=1
+//   - DDR3 L2:  Critical-Word-First 16-word (64B) line fills split cleanly at 32B L2 lines
+//   - VRAM:     4 KB dual-port BRAM @ 0xB8000..0xB8FFF
+//   - I/O & INTA: PC/AT ports + 8259A INTA + Port 0xF0 x87 FERR#/IGNNE#
+// -------------------------------------------------------------------------
+localparam [2:0]
+    WS_IDLE     = 3'd0,
+    WS_ROM_PIPE = 3'd1,
+    WS_VRAM_PRE = 3'd2,
+    WS_VRAM_RD  = 3'd3,
+    WS_L2_RD    = 3'd4,
+    WS_L2_W     = 3'd5,
+    WS_IO       = 3'd6,
+    WS_INTA     = 3'd7;
+
+reg [2:0]  mstate;
+reg        rom_v1, rom_v2;
+reg [4:0]  fill_rem;
+reg [3:0]  r_req_left, r_ack_left;
+reg [1:0]  io_lane;
+reg        io_we_q;
+
+wire [31:0] wb_baddr   = {wb_adr, 2'b00};
+wire        wb_is_rom  = (wb_baddr[31:16] == 16'h000F) || (wb_baddr[31:17] == 15'h7FFF);
+wire        wb_is_vram = (wb_baddr[31:12] == 20'h000B8);
+wire        wb_is_ddr  = (wb_baddr[31:27] == 5'd0) && !wb_is_rom && !wb_is_vram;
+wire        wb_req     = wb_cyc && wb_stb;
+wire        wb_take    = wb_req && !wb_stall;
+
+assign rom_rd_addr = wb_adr[15:2];
+
+// Decode first selected byte lane & length for I/O cycles
+reg [1:0] sel_lo;
+reg [2:0] sel_n;
 always @(*) begin
-    avm_waitrequest = 1'b1;
-    if (mstate == MS_IDLE && !fpu_req_active && !fpu_mem_active && !(fpu_cmd_pend && fpu_cmd_has_mem_r)) begin
-        // Never send the combinational TLB physical address back to
-        // the L1 tag RAM enable through ROM/VRAM address classification.
-        if (l2_req_ready)
-            avm_waitrequest = 1'b0;
+    if (wb_sel[0])      sel_lo = 2'd0;
+    else if (wb_sel[1]) sel_lo = 2'd1;
+    else if (wb_sel[2]) sel_lo = 2'd2;
+    else                sel_lo = 2'd3;
+    sel_n = {2'b00, wb_sel[0]} + {2'b00, wb_sel[1]} + {2'b00, wb_sel[2]} + {2'b00, wb_sel[3]};
+end
+
+// Compute sub-burst chunk (1..8 words, staying inside a 32-byte L2 cache line)
+wire [4:0] cur_fill_rem = (fill_rem == 5'd0) ? 5'd16 : fill_rem;
+wire [4:0] max_in_l2    = 5'd8 - {2'b00, wb_adr[4:2]};
+wire [3:0] fill_chunk   = (max_in_l2 < cur_fill_rem) ? max_in_l2[3:0] : cur_fill_rem[3:0];
+wire [3:0] req_chunk    = wb_fill ? fill_chunk : 4'd1;
+
+// Combinational wb_stall
+always @(*) begin
+    wb_stall = 1'b1;
+    case (mstate)
+        WS_IDLE: begin
+            if (wb_req) begin
+                if (wb_tga != 2'd0) begin
+                    wb_stall = 1'b0; // I/O and INTA accepted immediately
+                end else if (wb_we) begin
+                    wb_stall = wb_is_ddr ? ~l2_req_ready : 1'b0;
+                end else begin
+                    if (wb_is_rom || wb_is_vram || !wb_is_ddr)
+                        wb_stall = 1'b0;
+                    else
+                        wb_stall = ~l2_req_ready;
+                end
+            end
+        end
+        WS_ROM_PIPE: begin
+            if (wb_req && (wb_tga == 2'd0) && !wb_we && wb_is_rom)
+                wb_stall = 1'b0; // 1-word/cycle pipelined ROM burst!
+        end
+        WS_L2_RD: begin
+            wb_stall = (r_req_left == 4'd0); // Accept remaining beats of current L2 burst chunk
+        end
+        default: wb_stall = 1'b1;
+    endcase
+end
+
+// 16-Entry Registered Ack FIFO (decouples read data muxes from Tetrium BIU critical path)
+(* ram_style = "distributed" *) reg [31:0] aq_mem [0:15];
+reg [3:0]  aq_wp, aq_rp;
+reg [4:0]  aq_n, pend;
+reg        aq_push;
+reg [31:0] aq_in;
+
+assign wb_dati = aq_mem[aq_rp];
+assign wb_ack  = (aq_n != 5'd0) && (pend != 5'd0);
+wire   aq_pop  = wb_ack;
+
+always @(*) begin
+    aq_push = 1'b0;
+    aq_in   = 32'd0;
+    case (mstate)
+        WS_IDLE: begin
+            if (wb_take && (wb_tga == 2'd0)) begin
+                if (wb_we && !wb_is_ddr) begin
+                    aq_push = 1'b1; // VRAM / unmapped write ack
+                end else if (!wb_we && !wb_is_rom && !wb_is_vram && !wb_is_ddr) begin
+                    aq_push = 1'b1;
+                    aq_in   = 32'hFFFF_FFFF;
+                end
+            end
+        end
+        WS_ROM_PIPE: begin
+            if (rom_v2) begin
+                aq_push = 1'b1;
+                aq_in   = rom_cpu_rdata;
+            end
+        end
+        WS_VRAM_RD: begin
+            aq_push = 1'b1;
+            aq_in   = vram_rdata;
+        end
+        WS_L2_RD: begin
+            if (l2_resp_rvalid) begin
+                aq_push = 1'b1;
+                aq_in   = l2_resp_rdata;
+            end
+        end
+        WS_L2_W: begin
+            if (l2_resp_wdone) begin
+                aq_push = 1'b1;
+            end
+        end
+        WS_IO: begin
+            if (io_we_q ? io_write_done : io_read_done) begin
+                aq_push = 1'b1;
+                aq_in   = io_read_data << {io_lane, 3'b000};
+            end
+        end
+        WS_INTA: begin
+            aq_push = 1'b1;
+            aq_in   = {24'd0, pic_inta_vec};
+        end
+        default: ;
+    endcase
+end
+
+always @(posedge clk) begin
+    if (cpu_rst) begin
+        aq_wp <= 4'd0;
+        aq_rp <= 4'd0;
+        aq_n  <= 5'd0;
+        pend  <= 5'd0;
+    end else begin
+        if (aq_push) begin
+            aq_mem[aq_wp] <= aq_in;
+            aq_wp         <= aq_wp + 4'd1;
+        end
+        if (aq_pop) begin
+            aq_rp <= aq_rp + 4'd1;
+        end
+        aq_n <= aq_n + (aq_push ? 5'd1 : 5'd0) - (aq_pop ? 5'd1 : 5'd0);
+        pend <= pend + (wb_take ? 5'd1 : 5'd0) - (aq_pop ? 5'd1 : 5'd0);
+    end
+end
+
+// PC/AT port 0x00F0 x87 FERR# / IGNNE# latch
+wire out_port_f0 = wb_take && (wb_tga == 2'd1) && wb_we && ({wb_adr[15:2], sel_lo} == 16'h00F0);
+always @(posedge clk) begin
+    if (cpu_rst) begin
+        fpu_ignne <= 1'b0;
+        ferr_q    <= 1'b0;
+    end else begin
+        ferr_q <= fpu_ferr;
+        if (!fpu_ferr)
+            fpu_ignne <= 1'b0;
+        else if (out_port_f0 && ferr_q)
+            fpu_ignne <= 1'b1;
     end
 end
 
 always @(posedge clk) begin
-    if (!sys_rst_n) begin
-        mstate            <= MS_IDLE;
-        avm_readdatavalid <= 1'b0;
-        avm_readdata      <= 32'd0;
-        fpu_mem_ready     <= 1'b0;
-        fpu_mem_rdata     <= 16'd0;
-        vram_we           <= 4'd0;
-        vram_addr         <= 10'd0;
-        vram_wdata        <= 32'd0;
-        rom_cpu_addr      <= 14'd0;
-        l2_req_valid      <= 1'b0;
-        l2_req_we         <= 1'b0;
-        l2_req_addr       <= 25'd0;
-        l2_req_len        <= 4'd1;
-        l2_req_wdata      <= 32'd0;
-        l2_req_wstrb      <= 4'd0;
-        burst_rem         <= 4'd0;
-        cur_baddr         <= 32'd0;
-        cur_wdata         <= 32'd0;
-        cur_wstrb         <= 4'd0;
-        fpu_second_byte   <= 1'b0;
-        fpu_lo_byte       <= 8'd0;
+    if (cpu_rst) begin
+        mstate           <= WS_IDLE;
+        rom_v1           <= 1'b0;
+        rom_v2           <= 1'b0;
+        fill_rem         <= 5'd0;
+        r_req_left       <= 4'd0;
+        r_ack_left       <= 4'd0;
+        vram_we          <= 4'd0;
+        vram_addr        <= 10'd0;
+        vram_wdata       <= 32'd0;
+        l2_req_valid     <= 1'b0;
+        l2_req_we        <= 1'b0;
+        l2_req_addr      <= 25'd0;
+        l2_req_len       <= 4'd1;
+        l2_req_wdata     <= 32'd0;
+        l2_req_wstrb     <= 4'd0;
+        io_read_do       <= 1'b0;
+        io_read_address  <= 16'd0;
+        io_read_length   <= 3'd0;
+        io_write_do      <= 1'b0;
+        io_write_address <= 16'd0;
+        io_write_length  <= 3'd0;
+        io_write_data    <= 32'd0;
+        io_lane          <= 2'd0;
+        io_we_q          <= 1'b0;
+        cpu_inta         <= 1'b0;
     end else begin
-        avm_readdatavalid <= 1'b0;
-        fpu_mem_ready     <= 1'b0;
-        vram_we           <= 4'd0;
+        vram_we  <= 4'd0;
+        cpu_inta <= 1'b0;
         if (l2_req_valid && l2_req_ready) l2_req_valid <= 1'b0;
 
+        // ROM 2-stage pipeline valid shift
+        rom_v2 <= rom_v1;
+        rom_v1 <= ((mstate == WS_IDLE || mstate == WS_ROM_PIPE) && wb_take && (wb_tga == 2'd0) && !wb_we && wb_is_rom);
+
+        if (!wb_cyc) fill_rem <= 5'd0;
+
         case (mstate)
-        MS_IDLE: begin
-            if (fpu_req_active) begin
-                fpu_second_byte <= 1'b0;
-                if (fpu_mem_we) begin
-                    if (fpu_is_vram) begin
-                        vram_addr <= fpu_mem_addr[11:2];
-                        case (fpu_mem_addr[1:0])
-                            2'd0: begin vram_wdata <= {16'd0, fpu_mem_wdata}; vram_we <= fpu_mem_word ? 4'b0011 : 4'b0001; end
-                            2'd1: begin vram_wdata <= {8'd0, fpu_mem_wdata, 8'd0}; vram_we <= fpu_mem_word ? 4'b0110 : 4'b0010; end
-                            2'd2: begin vram_wdata <= {fpu_mem_wdata, 16'd0}; vram_we <= fpu_mem_word ? 4'b1100 : 4'b0100; end
-                            2'd3: begin vram_wdata <= {fpu_mem_wdata[7:0], 24'd0}; vram_we <= 4'b1000; end
-                        endcase
-                        if (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3) begin
-                            fpu_second_byte <= 1'b1;
-                            mstate          <= MS_FPU_WR_HI;
-                        end else begin
-                            fpu_mem_ready <= 1'b1;
-                        end
-                    end else if (fpu_is_ddr) begin
-                        if (l2_req_ready) begin
-                            l2_req_valid <= 1'b1;
-                            l2_req_we    <= 1'b1;
-                            l2_req_addr  <= fpu_mem_addr[26:2];
-                            l2_req_len   <= 4'd1;
-                            case (fpu_mem_addr[1:0])
-                                2'd0: begin l2_req_wdata <= {16'd0, fpu_mem_wdata}; l2_req_wstrb <= fpu_mem_word ? 4'b0011 : 4'b0001; end
-                                2'd1: begin l2_req_wdata <= {8'd0, fpu_mem_wdata, 8'd0}; l2_req_wstrb <= fpu_mem_word ? 4'b0110 : 4'b0010; end
-                                2'd2: begin l2_req_wdata <= {fpu_mem_wdata, 16'd0}; l2_req_wstrb <= fpu_mem_word ? 4'b1100 : 4'b0100; end
-                                2'd3: begin l2_req_wdata <= {fpu_mem_wdata[7:0], 24'd0}; l2_req_wstrb <= 4'b1000; end
-                            endcase
-                            fpu_second_byte <= (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3);
-                            mstate          <= MS_FPU_AXI_W;
-                        end
-                    end else begin
-                        fpu_mem_ready <= 1'b1;
-                    end
-                end else begin
-                    // FPU Read
-                    if (fpu_is_rom) begin
-                        rom_cpu_addr    <= fpu_mem_addr[15:2];
-                        fpu_second_byte <= (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3);
-                        mstate          <= MS_FPU_RD_PRE;
-                    end else if (fpu_is_vram) begin
-                        vram_addr       <= fpu_mem_addr[11:2];
-                        fpu_second_byte <= (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3);
-                        mstate          <= MS_FPU_RD_PRE;
-                    end else if (fpu_is_ddr) begin
-                        if (l2_req_ready) begin
-                            l2_req_valid    <= 1'b1;
-                            l2_req_we       <= 1'b0;
-                            l2_req_addr     <= fpu_mem_addr[26:2];
-                            l2_req_len      <= 4'd1;
-                            fpu_second_byte <= (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3);
-                            mstate          <= MS_FPU_AXI_R;
-                        end
-                    end else begin
-                        fpu_mem_rdata <= 16'hFFFF;
-                        fpu_mem_ready <= 1'b1;
-                    end
-                end
-            end else if (avm_read && !avm_waitrequest) begin
-                cur_baddr <= cpu_baddr;
-                burst_rem <= (avm_burstcount == 4'd0) ? 4'd1 : avm_burstcount;
-                if (cpu_is_rom) begin
-                    rom_cpu_addr <= cpu_baddr[15:2];
-                    mstate       <= MS_ROM_PRE;
-                end else if (cpu_is_vram) begin
-                    vram_addr <= cpu_baddr[11:2];
-                    mstate    <= MS_VRAM_PRE;
-                end else if (cpu_is_ddr) begin
-                    if (l2_req_ready) begin
-                        l2_req_valid <= 1'b1;
-                        l2_req_we    <= 1'b0;
-                        l2_req_addr  <= cpu_baddr[26:2];
-                        l2_req_len   <= (avm_burstcount == 4'd0) ? 4'd1 : avm_burstcount;
-                        mstate       <= MS_AXI_R;
-                    end
-                end else begin
-                    mstate <= MS_DUMMY_RD;
-                end
-            end else if (avm_write && !avm_waitrequest) begin
-                if (cpu_is_vram) begin
-                    vram_addr  <= cpu_baddr[11:2];
-                    vram_wdata <= avm_writedata;
-                    vram_we    <= avm_byteenable;
-                end else if (cpu_is_ddr) begin
-                    if (l2_req_ready) begin
+        WS_IDLE: begin
+            if (wb_take) begin
+                if (wb_tga == 2'd1) begin
+                    io_we_q          <= wb_we;
+                    io_lane          <= sel_lo;
+                    io_read_do       <= ~wb_we;
+                    io_write_do      <= wb_we;
+                    io_read_address  <= {wb_adr[15:2], sel_lo};
+                    io_write_address <= {wb_adr[15:2], sel_lo};
+                    io_read_length   <= sel_n;
+                    io_write_length  <= sel_n;
+                    io_write_data    <= wb_dato >> {sel_lo, 3'b000};
+                    mstate           <= WS_IO;
+                end else if (wb_tga == 2'd2) begin
+                    cpu_inta <= 1'b1; // Latch top_irq into pic_inta_vec for next cycle WS_INTA
+                    mstate   <= WS_INTA;
+                end else if (wb_we) begin
+                    if (wb_is_vram) begin
+                        vram_addr  <= wb_adr[11:2];
+                        vram_wdata <= wb_dato;
+                        vram_we    <= wb_sel;
+                    end else if (wb_is_ddr) begin
                         l2_req_valid <= 1'b1;
                         l2_req_we    <= 1'b1;
-                        l2_req_addr  <= cpu_baddr[26:2];
+                        l2_req_addr  <= wb_adr[26:2];
                         l2_req_len   <= 4'd1;
-                        l2_req_wdata <= avm_writedata;
-                        l2_req_wstrb <= avm_byteenable;
-                        mstate       <= MS_AXI_B;
+                        l2_req_wdata <= wb_dato;
+                        l2_req_wstrb <= wb_sel;
+                        mstate       <= WS_L2_W;
+                    end
+                end else begin
+                    if (wb_is_rom) begin
+                        mstate <= WS_ROM_PIPE;
+                    end else if (wb_is_vram) begin
+                        vram_addr <= wb_adr[11:2];
+                        mstate    <= WS_VRAM_PRE;
+                    end else if (wb_is_ddr) begin
+                        l2_req_valid <= 1'b1;
+                        l2_req_we    <= 1'b0;
+                        l2_req_addr  <= wb_adr[26:2];
+                        l2_req_len   <= req_chunk;
+                        r_req_left   <= req_chunk - 4'd1;
+                        r_ack_left   <= req_chunk;
+                        if (wb_fill)
+                            fill_rem <= cur_fill_rem - {1'b0, req_chunk};
+                        mstate       <= WS_L2_RD;
                     end
                 end
             end
         end
 
-        MS_ROM_PRE: begin
-            if (burst_rem > 4'd1)
-                rom_cpu_addr <= rom_cpu_addr + 14'd1;
-            mstate <= MS_ROM_RD;
-        end
-
-        MS_VRAM_PRE: begin
-            if (burst_rem > 4'd1)
-                vram_addr <= vram_addr + 10'd1;
-            mstate <= MS_VRAM_RD;
-        end
-
-        MS_FPU_RD_PRE: begin
-            if (fpu_second_byte) begin
-                rom_cpu_addr <= rom_cpu_addr + 14'd1;
-                vram_addr    <= vram_addr + 10'd1;
-            end
-            mstate <= MS_FPU_RD_W;
-        end
-
-        MS_ROM_RD: begin
-            avm_readdatavalid <= 1'b1;
-            avm_readdata      <= rom_cpu_rdata;
-            if (burst_rem <= 4'd1) begin
-                mstate <= MS_IDLE;
-            end else begin
-                burst_rem    <= burst_rem - 4'd1;
-                rom_cpu_addr <= rom_cpu_addr + 14'd1;
+        WS_ROM_PIPE: begin
+            // Stay until no more consecutive ROM read beats and 2-stage BRAM pipeline has drained
+            if (!wb_take && !rom_v1) begin
+                mstate <= WS_IDLE;
             end
         end
 
-        MS_VRAM_RD: begin
-            avm_readdatavalid <= 1'b1;
-            avm_readdata      <= vram_rdata;
-            if (burst_rem <= 4'd1) begin
-                mstate <= MS_IDLE;
-            end else begin
-                burst_rem <= burst_rem - 4'd1;
-                vram_addr <= vram_addr + 10'd1;
+        WS_VRAM_PRE: begin
+            mstate <= WS_VRAM_RD;
+        end
+
+        WS_VRAM_RD: begin
+            mstate <= WS_IDLE;
+        end
+
+        WS_L2_RD: begin
+            if (wb_take)
+                r_req_left <= r_req_left - 4'd1;
+            if (l2_resp_rvalid)
+                r_ack_left <= r_ack_left - 4'd1;
+            if (((r_req_left - (wb_take ? 4'd1 : 4'd0)) == 4'd0) &&
+                ((r_ack_left - (l2_resp_rvalid ? 4'd1 : 4'd0)) == 4'd0)) begin
+                mstate <= WS_IDLE;
             end
         end
 
-        MS_DUMMY_RD: begin
-            avm_readdatavalid <= 1'b1;
-            avm_readdata      <= 32'hFFFF_FFFF;
-            if (burst_rem <= 4'd1) mstate <= MS_IDLE;
-            else burst_rem <= burst_rem - 4'd1;
+        WS_L2_W: begin
+            if (l2_resp_wdone)
+                mstate <= WS_IDLE;
         end
 
-        // --- CPU L2 Read/Write completion ---
-        MS_AXI_R: begin
-            if (l2_resp_rvalid) begin
-                avm_readdatavalid <= 1'b1;
-                avm_readdata      <= l2_resp_rdata;
-                if (burst_rem <= 4'd1) mstate <= MS_IDLE;
-                else burst_rem <= burst_rem - 4'd1;
+        WS_IO: begin
+            if (io_we_q ? io_write_done : io_read_done) begin
+                io_read_do  <= 1'b0;
+                io_write_do <= 1'b0;
+                mstate      <= WS_IDLE;
             end
         end
 
-        MS_AXI_B: begin
-            if (l2_resp_wdone) mstate <= MS_IDLE;
+        WS_INTA: begin
+            mstate <= WS_IDLE;
         end
 
-        // --- FPU Read/Write completion states ---
-        MS_FPU_RD_W: begin : blk_fpu_local_rd
-            reg [31:0] w32;
-            w32 = fpu_is_rom ? rom_cpu_rdata : vram_rdata;
-            if (fpu_second_byte) begin
-                fpu_lo_byte  <= w32[31:24];
-                rom_cpu_addr <= rom_cpu_addr + 14'd1;
-                vram_addr    <= vram_addr + 10'd1;
-                mstate       <= MS_FPU_RD_HI;
-            end else begin
-                case (fpu_mem_addr[1:0])
-                    2'd0: fpu_mem_rdata <= fpu_mem_word ? w32[15:0]  : {8'd0, w32[7:0]};
-                    2'd1: fpu_mem_rdata <= fpu_mem_word ? w32[23:8]  : {8'd0, w32[15:8]};
-                    2'd2: fpu_mem_rdata <= fpu_mem_word ? w32[31:16] : {8'd0, w32[23:16]};
-                    2'd3: fpu_mem_rdata <= {8'd0, w32[31:24]};
-                endcase
-                fpu_mem_ready <= 1'b1;
-                mstate        <= MS_IDLE;
-            end
-        end
-
-        MS_FPU_RD_HI: begin : blk_fpu_local_rd2
-            reg [31:0] w32;
-            w32 = fpu_is_rom ? rom_cpu_rdata : vram_rdata;
-            fpu_mem_rdata <= {w32[7:0], fpu_lo_byte};
-            fpu_mem_ready <= 1'b1;
-            mstate        <= MS_IDLE;
-        end
-
-        MS_FPU_WR_HI: begin
-            vram_addr     <= vram_addr + 10'd1;
-            vram_wdata    <= {24'd0, fpu_mem_wdata[15:8]};
-            vram_we       <= 4'b0001;
-            fpu_mem_ready <= 1'b1;
-            mstate        <= MS_IDLE;
-        end
-
-        MS_FPU_AXI_R: begin
-            if (l2_resp_rvalid) begin
-                if (fpu_second_byte) begin
-                    fpu_lo_byte     <= l2_resp_rdata[31:24];
-                    fpu_second_byte <= 1'b0;
-                    l2_req_valid    <= 1'b1;
-                    l2_req_we       <= 1'b0;
-                    l2_req_addr     <= l2_req_addr + 25'd1;
-                    l2_req_len      <= 4'd1;
-                end else if (fpu_mem_word && fpu_mem_addr[1:0] == 2'd3) begin
-                    fpu_mem_rdata <= {l2_resp_rdata[7:0], fpu_lo_byte};
-                    fpu_mem_ready <= 1'b1;
-                    mstate        <= MS_IDLE;
-                end else begin
-                    case (fpu_mem_addr[1:0])
-                        2'd0: fpu_mem_rdata <= fpu_mem_word ? l2_resp_rdata[15:0]  : {8'd0, l2_resp_rdata[7:0]};
-                        2'd1: fpu_mem_rdata <= fpu_mem_word ? l2_resp_rdata[23:8]  : {8'd0, l2_resp_rdata[15:8]};
-                        2'd2: fpu_mem_rdata <= fpu_mem_word ? l2_resp_rdata[31:16] : {8'd0, l2_resp_rdata[23:16]};
-                        2'd3: fpu_mem_rdata <= {8'd0, l2_resp_rdata[31:24]};
-                    endcase
-                    fpu_mem_ready <= 1'b1;
-                    mstate        <= MS_IDLE;
-                end
-            end
-        end
-
-        MS_FPU_AXI_W: begin
-            if (l2_resp_wdone) begin
-                if (fpu_second_byte) begin
-                    fpu_second_byte <= 1'b0;
-                    l2_req_valid    <= 1'b1;
-                    l2_req_we       <= 1'b1;
-                    l2_req_addr     <= l2_req_addr + 25'd1;
-                    l2_req_len      <= 4'd1;
-                    l2_req_wdata    <= {24'd0, fpu_mem_wdata[15:8]};
-                    l2_req_wstrb    <= 4'b0001;
-                end else begin
-                    fpu_mem_ready <= 1'b1;
-                    mstate        <= MS_IDLE;
-                end
-            end
-        end
-
-        default: mstate <= MS_IDLE;
+        default: mstate <= WS_IDLE;
         endcase
     end
 end
@@ -948,7 +824,7 @@ always @(posedge clk) begin
         fpu_led_cnt <= 20'd0;
         io_led_cnt  <= 20'd0;
     end else begin
-        if (fpu_busy || fpu_cmd_valid) fpu_led_cnt <= 20'hFFFFF;
+        if (fpu_busy) fpu_led_cnt <= 20'hFFFFF;
         else if (fpu_led_cnt != 20'd0) fpu_led_cnt <= fpu_led_cnt - 20'd1;
 
         if ((io_write_do && io_is_uart) || sd_req_pending) io_led_cnt <= 20'hFFFFF;
@@ -1057,7 +933,7 @@ always @(posedge clk) begin
                 S_AXI_RVALID <= 1'b1;
                 S_AXI_RRESP  <= 2'b00;
                 case (S_AXI_ARADDR[7:2])
-                    6'h00: S_AXI_RDATA <= {post_code, 8'd0, 8'd0, 4'd0, fpu_busy, 1'b0, uart_rx_ready, uart_tx_valid};
+                    6'h00: S_AXI_RDATA <= {post_code, 8'd0, 8'd0, 4'd0, fpu_busy, cpu_halted, uart_rx_ready, uart_tx_valid};
                     6'h01: begin S_AXI_RDATA <= {24'd0, uart_tx_data}; uart_tx_pop <= uart_tx_valid; end
                     6'h03: S_AXI_RDATA <= {29'd0, 1'b0, 1'b0, ctrl_soft_reset};
                     6'h04: S_AXI_RDATA <= {4'd0, uart_tx_count, 7'd0, uart_rx_count};
