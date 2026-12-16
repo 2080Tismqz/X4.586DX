@@ -1,6 +1,6 @@
-// l2_cache_axi.v - 128 KB Direct-Mapped Unified L2 Cache + 8-Deep Posted Write Buffer
+// l2_cache_axi.v - 128 KB Direct-Mapped Unified L2 Cache + 64-Deep Pipelined Posted Write Buffer
 //   - 4096 lines x 32 bytes (8 x 32-bit words) = 32x RAMB36E1 data + 2x RAMB36E1 tag/valid
-//   - Write-Through with 8-deep Non-Blocking Posted Write Buffer (100% DDR3/SD0/JTAG coherent)
+//   - Write-Through with 64-deep FIFO & up to 16-outstanding streamed AXI writes (100% DDR3/SD0/JTAG coherent)
 //   - 8-word (ARLEN=7) AXI3 INCR burst refill on read miss
 //   - Maps 128 MB linear address [26:0] -> DDR3 0x0800_0000..0x0FFF_FFFF
 `timescale 1ns/1ps
@@ -54,23 +54,24 @@ module l2_cache_axi (
 (* ram_style = "block" *) reg [10:0] tag_ram [0:4095];
 
 // ---------------------------------------------------------------------------
-// 8-Deep Non-Blocking Posted Write Buffer (drains to AXI AW/W/B in background)
+// 64-Deep Non-Blocking Posted Write Buffer + 16-Outstanding AXI Write Streamer
 // ---------------------------------------------------------------------------
-reg [26:2] wb_addr [0:7];
-reg [31:0] wb_data [0:7];
-reg [3:0]  wb_strb [0:7];
-reg [2:0]  wb_head, wb_tail;
-reg [3:0]  wb_cnt;
-wire       wb_empty = (wb_cnt == 4'd0);
-wire       wb_full  = (wb_cnt == 4'd8);
-
-// AXI Write-Drain FSM (runs independently of L2 read hits!)
+(* ram_style = "distributed" *) reg [26:2] wb_addr [0:63];
+(* ram_style = "distributed" *) reg [31:0] wb_data [0:63];
+(* ram_style = "distributed" *) reg [3:0]  wb_strb [0:63];
+reg [5:0]  wb_head, wb_tail;
+reg [6:0]  wb_cnt;
+reg [4:0]  b_pend; // In-flight AXI writes awaiting M_AXI_BVALID (max 16)
+// AXI Write-Drain FSM (streams AW+W back-to-back into S_AXI_HP0 FIFO without stalling on BVALID)
 localparam [1:0]
     WS_IDLE = 2'd0,
-    WS_AW   = 2'd1,
-    WS_W    = 2'd2,
-    WS_B    = 2'd3;
+    WS_AW   = 2'd1;
 reg [1:0] wstate;
+
+wire       wb_empty    = (wb_cnt == 7'd0);
+wire       wb_full     = (wb_cnt == 7'd64);
+wire       b_full      = (b_pend >= 5'd16);
+wire       all_wr_done = wb_empty && (wstate == WS_IDLE) && (b_pend == 5'd0);
 
 // L2 Main FSM
 localparam [2:0]
@@ -136,9 +137,12 @@ end
 // Accept new request in L2_IDLE when write buffer has room (for writes) and no invalidate pending
 assign req_ready = (state == L2_IDLE) && !inv_req && !inv_pend && (!req_we || !wb_full);
 
-// Track write buffer push/pop
-wire wb_push = (state == L2_TAG_CHK) && cur_we && !wb_full;
-wire wb_pop  = (wstate == WS_B) && M_AXI_BVALID;
+// Track write buffer push / AXI write issue / BVALID retirement
+wire wb_push  = (state == L2_TAG_CHK) && cur_we && !wb_full;
+wire aw_done  = !M_AXI_AWVALID || M_AXI_AWREADY;
+wire w_done   = !M_AXI_WVALID  || M_AXI_WREADY;
+wire wb_issue = !wb_empty && !b_full && ((wstate == WS_IDLE) || ((wstate == WS_AW) && aw_done && w_done));
+wire b_retire = M_AXI_BVALID;
 
 always @(posedge clk) begin
     if (!rst_n) begin
@@ -146,9 +150,10 @@ always @(posedge clk) begin
         flush_cnt     <= 12'd0;
         inv_pend      <= 1'b0;
         wstate        <= WS_IDLE;
-        wb_head       <= 3'd0;
-        wb_tail       <= 3'd0;
-        wb_cnt        <= 4'd0;
+        wb_head       <= 6'd0;
+        wb_tail       <= 6'd0;
+        wb_cnt        <= 7'd0;
+        b_pend        <= 5'd0;
         cur_we        <= 1'b0;
         cur_addr      <= 25'd0;
         cur_rem       <= 4'd0;
@@ -174,22 +179,23 @@ always @(posedge clk) begin
         resp_wdone  <= 1'b0;
         if (inv_req) inv_pend <= 1'b1;
 
-        // --- Posted Write Buffer push/pop ---
+        // --- Posted Write Buffer push/issue & BVALID retirement ---
         if (wb_push) begin
             wb_addr[wb_tail] <= cur_addr;
             wb_data[wb_tail] <= cur_wdata;
             wb_strb[wb_tail] <= cur_wstrb;
-            wb_tail          <= wb_tail + 3'd1;
+            wb_tail          <= wb_tail + 6'd1;
         end
-        if (wb_pop) begin
-            wb_head <= wb_head + 3'd1;
+        if (wb_issue) begin
+            wb_head <= wb_head + 6'd1;
         end
-        wb_cnt <= wb_cnt + (wb_push ? 4'd1 : 4'd0) - (wb_pop ? 4'd1 : 4'd0);
+        wb_cnt <= wb_cnt + (wb_push ? 7'd1 : 7'd0) - (wb_issue ? 7'd1 : 7'd0);
+        b_pend <= b_pend + (wb_issue ? 5'd1 : 5'd0) - (b_retire ? 5'd1 : 5'd0);
 
-        // --- Independent AXI Write-Drain FSM ---
+        // --- Independent Pipelined AXI Write-Stream FSM ---
         case (wstate)
         WS_IDLE: begin
-            if (!wb_empty) begin
+            if (wb_issue) begin
                 M_AXI_AWADDR  <= {5'b00001, wb_addr[wb_head], 2'b00};
                 M_AXI_AWLEN   <= 4'd0;
                 M_AXI_AWVALID <= 1'b1;
@@ -203,15 +209,20 @@ always @(posedge clk) begin
         WS_AW: begin
             if (M_AXI_AWVALID && M_AXI_AWREADY) M_AXI_AWVALID <= 1'b0;
             if (M_AXI_WVALID  && M_AXI_WREADY)  M_AXI_WVALID  <= 1'b0;
-            if ((!M_AXI_AWVALID || M_AXI_AWREADY) && (!M_AXI_WVALID || M_AXI_WREADY)) begin
-                M_AXI_AWVALID <= 1'b0;
-                M_AXI_WVALID  <= 1'b0;
-                wstate        <= WS_B;
-            end
-        end
-        WS_B: begin
-            if (M_AXI_BVALID) begin
-                wstate <= WS_IDLE;
+            if (aw_done && w_done) begin
+                if (wb_issue) begin
+                    M_AXI_AWADDR  <= {5'b00001, wb_addr[wb_head], 2'b00};
+                    M_AXI_AWLEN   <= 4'd0;
+                    M_AXI_AWVALID <= 1'b1;
+                    M_AXI_WDATA   <= wb_data[wb_head];
+                    M_AXI_WSTRB   <= wb_strb[wb_head];
+                    M_AXI_WLAST   <= 1'b1;
+                    M_AXI_WVALID  <= 1'b1;
+                end else begin
+                    M_AXI_AWVALID <= 1'b0;
+                    M_AXI_WVALID  <= 1'b0;
+                    wstate        <= WS_IDLE;
+                end
             end
         end
         default: wstate <= WS_IDLE;
@@ -229,7 +240,7 @@ always @(posedge clk) begin
 
         L2_IDLE: begin
             if (inv_pend) begin
-                if (wb_empty && (wstate == WS_IDLE)) begin
+                if (all_wr_done) begin
                     inv_pend  <= 1'b0;
                     flush_cnt <= 12'd0;
                     state     <= L2_FLUSH;
@@ -274,8 +285,8 @@ always @(posedge clk) begin
                     state    <= L2_RD_HIT;
                 end
             end else begin
-                // Read Miss: ensure Posted Write Buffer is fully drained to DDR3 before refill!
-                if (wb_empty && wstate == WS_IDLE) begin
+                // Read Miss: ensure Posted Write Buffer & all in-flight AXI BVALIDs are drained before refill!
+                if (all_wr_done) begin
                     M_AXI_ARADDR  <= {5'b00001, cur_addr[26:5], 5'd0};
                     M_AXI_ARLEN   <= 4'd7; // 8-word (32-byte) AXI3 burst!
                     M_AXI_ARVALID <= 1'b1;
@@ -304,7 +315,7 @@ always @(posedge clk) begin
         end
 
         L2_DRAIN_WB: begin
-            if (wb_empty && wstate == WS_IDLE) begin
+            if (all_wr_done) begin
                 M_AXI_ARADDR  <= {5'b00001, cur_addr[26:5], 5'd0};
                 M_AXI_ARLEN   <= 4'd7;
                 M_AXI_ARVALID <= 1'b1;

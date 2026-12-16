@@ -40,8 +40,5 @@ set_property PACKAGE_PIN M20 [get_ports hdmi_out_en]
 set_property IOSTANDARD LVCMOS33 [get_ports hdmi_out_en]
 set_false_path -to [get_ports hdmi_out_en]
 
-# Synchronous divide-by-2 clock for 80-bit x87 FPU via BUFGCE (80 MHz / 2 = 40 MHz, 25 ns)
-create_generated_clock -name fpu_clk -source [get_pins -hier *u_fpu_bufgce/I] -edges {1 2 5} [get_pins -hier *u_fpu_bufgce/O]
-
-# Asynchronous clock groups between Zynq FCLK0 (80 MHz + fpu_clk) and PL 50 MHz / MMCM pixel clocks
+# Synchronous 1:1 80 MHz CPU + i86767 FPU on Zynq FCLK0; asynchronous to PL 50 MHz / MMCM pixel clocks
 set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks clk_fpga_0] -group [get_clocks -include_generated_clocks pl_clk_50m]

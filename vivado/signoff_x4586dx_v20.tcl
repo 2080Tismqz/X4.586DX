@@ -13,22 +13,26 @@ if {![regexp {\|\s*Slice LUTs\*?\s*\|\s*([0-9]+)\s*\|} $util -> lut_count]} {
 }
 if {$lut_count > 46800} {lappend reasons "LUT $lut_count > 46800"}
 puts "X4.586DX v2.0 Slice LUTs: $lut_count / 53200"
-foreach {name period min_setup} {clk_fpga_0 12.5 0.0 fpu_clk 25.0 0.100} {
+foreach {name period min_setup} {clk_fpga_0 12.5 0.0} {
     set clk [get_clocks $name]
     if {[llength $clk] != 1 || abs([get_property PERIOD $clk]-$period) > 0.001} {
         error "Wrong or missing $name clock"
     }
     set setup [v20_path_slack max -to $clk]
     set hold [v20_path_slack min -to $clk]
-    puts "X4.586DX v2.0 $name setup=$setup hold=$hold"
+    puts "X4.586DX $name (80 MHz 1:1 CPU+FPU) setup=$setup hold=$hold"
     if {$setup < $min_setup} {lappend reasons "$name setup $setup < $min_setup"}
     if {$hold < 0.05} {lappend reasons "$name hold $hold < 0.05"}
 }
-foreach {a b} {clk_fpga_0 fpu_clk fpu_clk clk_fpga_0} {
-    foreach d {min max} {
-        puts "X4.586DX v2.0 $a -> $b $d [v20_path_slack $d -from [get_clocks $a] -to [get_clocks $b]]"
-    }
+set fpu_seqs [get_cells -hierarchical -filter {NAME =~ *u_i86767* && IS_SEQUENTIAL}]
+if {[llength $fpu_seqs] == 0} {
+    error "Missing u_i86767 sequential cells"
 }
+set fpu_setup [v20_path_slack max -to $fpu_seqs]
+set fpu_hold  [v20_path_slack min -to $fpu_seqs]
+puts "X4.586DX u_i86767 (80 MHz 1:1) setup=$fpu_setup hold=$fpu_hold"
+if {$fpu_setup < 0.0} {lappend reasons "u_i86767 setup $fpu_setup < 0.0"}
+if {$fpu_hold < 0.05} {lappend reasons "u_i86767 hold $fpu_hold < 0.05"}
 if {[v20_path_slack min] < 0 || [v20_path_slack max] < 0} {
     lappend reasons "negative global slack"
 }

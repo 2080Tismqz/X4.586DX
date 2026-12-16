@@ -5,8 +5,8 @@
 //   - Connects TetriumSX's 80 MHz M/E/W pipeline & 32 KB dual-bank L1 D-cache directly to the
 //     i86767 (i8087_fpu) 80-bit hardware x87 execution engine (16-DSP 64x64 multiplier, CW.PC
 //     early-terminating 0-ULP Radix-4 FDIV/FSQRT, BRAM CORDIC/BKM transcendentals).
-//   - Runs i86767 on a synchronous divide-by-2 BUFGCE clock (40 MHz @ 80 MHz CPU, zero CDC
-//     metastability), with all outputs to TetriumSX registered in the 80 MHz domain.
+//   - Runs i86767 1:1 synchronously at the full 80 MHz CPU clock (zero divider / CDC overhead),
+//     with all inputs and outputs registered at the 80 MHz fusion boundary.
 //   - Includes an 80 MHz 1-entry lookahead command buffer (full) so early-completing x87
 //     instructions retire in 1 CPU cycle without stalling concurrent integer execution.
 `timescale 1ns/1ps
@@ -50,29 +50,9 @@ module tetrium_i86767_fusion (
   wire _unused_ok = &{1'b0, nx_op, nx_modrm, nx_adv};
 
   // -------------------------------------------------------------------------
-  // Synchronous divide-by-2 BUFGCE clock for i86767 (80 MHz / 2 = 40 MHz)
-  // Keep divider free-running across reset so synchronous FPU reset runs cleanly.
+  // 1:1 Synchronous 80 MHz Clocking for Pipelined i86767 Hardware x87 FPU
   // -------------------------------------------------------------------------
-  logic fpu_div_bit = 1'b0;
-  always_ff @(posedge clk) fpu_div_bit <= ~fpu_div_bit;
-  wire  fpu_ce = fpu_div_bit;
-  wire  fpu_clk;
-
-`ifdef SIMULATION
-  logic fpu_ce_lat = 1'b0;
-  always_ff @(negedge clk) fpu_ce_lat <= fpu_ce;
-  assign fpu_clk = clk & fpu_ce_lat;
-`elsif SIM
-  logic fpu_ce_lat = 1'b0;
-  always_ff @(negedge clk) fpu_ce_lat <= fpu_ce;
-  assign fpu_clk = clk & fpu_ce_lat;
-`else
-  BUFGCE u_fpu_bufgce (
-      .I  (clk),
-      .CE (fpu_ce),
-      .O  (fpu_clk)
-  );
-`endif
+  wire fpu_clk   = clk;
   assign fpu_clk_o = fpu_clk;
 
   // -------------------------------------------------------------------------
@@ -89,22 +69,22 @@ module tetrium_i86767_fusion (
   wire         strm_wants_in;
   wire [15:0]  raw_cw, raw_sw, raw_tw;
 
-  logic        res_push_seen;
   logic        in_ack_r;
+  logic        strm_in_v_r;
+  logic [79:0] strm_in_d_r;
   logic [15:0] cw_r, sw_r, tw_r;
   logic        cwm_r, wblk_r;
 
-  // Dispatch pending command to 40 MHz i86767 on fpu_ce when FPU is idle and no unacked store sits in st_v
+  // Dispatch pending command to 80 MHz i86767 when FPU is idle and no unacked store sits in st_v
   wire can_launch    = pend_v && !core_busy && !res_push && !st_v;
-  wire launch_at_ce  = fpu_ce && can_launch;
-  wire strm_in_take  = strm_wants_in && in_v && !in_ack_r;
+  wire strm_in_latch = strm_wants_in && in_v && !in_ack_r && !strm_in_v_r;
 
   // Next-state command queue transitions (80 MHz)
   logic pend_v_n, buf_v_n;
   always_comb begin
     pend_v_n = pend_v;
     buf_v_n  = buf_v;
-    if (launch_at_ce) begin
+    if (can_launch) begin
       if (cmd_v) begin
         // Simultaneous launch + new cmd_v (buf_v must be 0 since !full is required for cmd_v)
         pend_v_n = 1'b1;
@@ -116,9 +96,7 @@ module tetrium_i86767_fusion (
         pend_v_n = 1'b0;
       end
     end else if (cmd_v) begin
-      if (!pend_v && !core_busy && !res_push) begin
-        pend_v_n = 1'b1;
-      end else if (!pend_v) begin
+      if (!pend_v) begin
         pend_v_n = 1'b1;
       end else begin
         buf_v_n  = 1'b1;
@@ -127,7 +105,7 @@ module tetrium_i86767_fusion (
   end
 
   wire busy_cur = core_busy || pend_v || res_push;
-  // Hold busy_n high for 1 registered 80 MHz cycle after core_busy/res_push clear so cw_r/sw_r/tw_r/st_v are 100% settled
+  // Hold busy high for 1 registered 80 MHz cycle after core_busy/res_push clear so cw_r/sw_r/tw_r/st_v are 100% settled
   logic post_hold;
   wire  raw_active = core_busy || pend_v || buf_v || res_push;
 
@@ -143,8 +121,9 @@ module tetrium_i86767_fusion (
       buf_mem       <= 80'd0;
       st_v          <= 1'b0;
       st_d          <= 80'd0;
-      res_push_seen <= 1'b0;
       in_ack_r      <= 1'b0;
+      strm_in_v_r   <= 1'b0;
+      strm_in_d_r   <= 80'd0;
       cw_r          <= 16'h037F;
       sw_r          <= 16'h0000;
       tw_r          <= 16'hFFFF;
@@ -152,7 +131,8 @@ module tetrium_i86767_fusion (
       post_hold     <= 1'b0;
       wblk_r        <= 1'b0;
     end else begin
-      in_ack_r <= 1'b0;
+      in_ack_r    <= 1'b0;
+      strm_in_v_r <= 1'b0;
 
       // Sample architectural status/control words into 80 MHz registers
       cw_r  <= raw_cw;
@@ -163,7 +143,7 @@ module tetrium_i86767_fusion (
       // Command queue data movement
       pend_v <= pend_v_n;
       buf_v  <= buf_v_n;
-      if (launch_at_ce) begin
+      if (can_launch) begin
         if (cmd_v) begin
           pend_op    <= cmd_op;
           pend_modrm <= cmd_modrm;
@@ -185,22 +165,20 @@ module tetrium_i86767_fusion (
         end
       end
 
-      // Store / result capture from 40 MHz res_push -> 80 MHz st_v / st_d
-      if (fpu_ce) begin
-        res_push_seen <= 1'b0;
-      end
+      // Store / result capture from 80 MHz res_push -> st_v / st_d
       if (st_ack) begin
         st_v <= 1'b0;
       end
-      if (res_push && !res_push_seen) begin
-        st_v          <= 1'b1;
-        st_d          <= res_data;
-        res_push_seen <= 1'b1;
+      if (res_push) begin
+        st_v <= 1'b1;
+        st_d <= res_data;
       end
 
-      // Streaming input item ack (FLDENV / FRSTOR)
-      if (fpu_ce && strm_in_take) begin
-        in_ack_r <= 1'b1;
+      // Registered streaming input item capture & ack (FLDENV / FRSTOR)
+      if (strm_in_latch) begin
+        in_ack_r    <= 1'b1;
+        strm_in_v_r <= 1'b1;
+        strm_in_d_r <= cmd_mem;
       end
 
       // 1-cycle settle guard when FPU transitions from active to idle
@@ -240,11 +218,11 @@ module tetrium_i86767_fusion (
       .fpu_busy      (core_busy),
       .fpu_mem_active(),
       .fpu_int       (),
-      .cmd_mem_data  (strm_wants_in ? cmd_mem : pend_mem),
+      .cmd_mem_data  (strm_in_v_r ? strm_in_d_r : pend_mem),
       .res_hold      (st_v),
       .res_push      (res_push),
       .res_data      (res_data),
-      .strm_in_valid (strm_in_take),
+      .strm_in_valid (strm_in_v_r),
       .strm_wants_in (strm_wants_in),
       .mem_req       (),
       .mem_we        (),

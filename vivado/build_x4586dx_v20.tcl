@@ -2,7 +2,7 @@
 # build_x4586dx_v20.tcl - Vivado 2026.1 Build for MicroPhase Mizar Z7 (XC7Z020-2)
 #   X4.586DX v2.0:
 #   - TetriumSX 8-stage pipelined integer core + Pentium P5 ISA + 4 MiB PSE @ 80 MHz
-#   - Deeply Fused i86767 80-bit Hardware x87 FPU @ 40 MHz (synchronous BUFGCE /2)
+#   - Deeply Fused i86767 80-bit Hardware x87 FPU @ 80 MHz (1:1 synchronous)
 #   - 16 KB L1 I$ + 32 KB Dual-Bank L1 D$ + 128 KB BRAM L2 Cache -> Native AXI3 HP0
 #   - HDMI1 640x480@60Hz TMDS (isolated 25/125 MHz MMCM) + PS SD0 + QSPI + UART1
 # ==============================================================================
@@ -22,7 +22,7 @@ if {[lsearch -exact $argv "-resume-impl"] >= 0} {
     if {[lsearch -exact $argv "-from-bd"] >= 0} {
         open_project "$proj_dir/$proj_name.xpr"
     } else {
-    puts "=== Creating Vivado Project $proj_name ($part_name) X4.586DX v2.0 (80/40 MHz) ==="
+    puts "=== Creating Vivado Project $proj_name ($part_name) X4.586DX (80/80 MHz 1:1) ==="
     create_project -force $proj_name $proj_dir -part $part_name
 
     set sv_files [list \
@@ -193,7 +193,7 @@ if {[lsearch -exact $argv "-resume-impl"] >= 0} {
     file copy -force "$root_dir/rtl/tetrium/gen/ucode_rom.hex" "$proj_dir/${proj_name}.runs/synth_1/ucode_rom.hex"
 
     source "$root_dir/vivado/configure_threads_v24.tcl"
-    puts "=== Launching X4.586DX v2.0 (80/40 MHz) Synthesis ==="
+    puts "=== Launching X4.586DX (80/80 MHz 1:1) Synthesis ==="
     launch_runs synth_1 -jobs 8
     wait_on_run synth_1
     if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
@@ -211,7 +211,7 @@ if {[lsearch -exact $argv "-resume-impl"] >= 0} {
     }
 }
 
-puts "=== Launching X4.586DX v2.0 (80/40 MHz) Implementation ==="
+puts "=== Launching X4.586DX (80/80 MHz 1:1) Implementation ==="
 launch_runs impl_1 -jobs 8
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
@@ -219,7 +219,7 @@ if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
 }
 
 open_run impl_1
-foreach c {clk_fpga_0 fpu_clk} {
+foreach c {clk_fpga_0} {
     set_clock_uncertainty -setup 0 [get_clocks $c]
     set_clock_uncertainty -hold 0 [get_clocks $c]
 }
